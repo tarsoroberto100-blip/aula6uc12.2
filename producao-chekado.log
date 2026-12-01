@@ -1,0 +1,67 @@
+// CTF Forense — análise do producao.log (JSON Lines) com Node.js
+const fs = require('node:fs');
+const path = require('node:path');
+
+// Aceita o log em materiais/producao.log (como no guia) ou na mesma pasta do script
+const candidatos = [
+  path.join(__dirname, 'materiais', 'producao.log'),
+  path.join(__dirname, 'producao.log'),
+];
+const arquivo = candidatos.find((p) => fs.existsSync(p));
+if (!arquivo) {
+  console.error('producao.log nao encontrado. Procurei em:\n' + candidatos.join('\n'));
+  process.exit(1);
+}
+
+// Cada linha vira { linha, ...log } (linha = numero real no arquivo, comecando em 1)
+const logs = fs
+  .readFileSync(arquivo, 'utf8')
+  .trim()
+  .split('\n')
+  .map((l, i) => ({ linha: i + 1, ...JSON.parse(l) }));
+
+console.log(`Arquivo: ${path.relative(process.cwd(), arquivo)} | ${logs.length} linhas\n`);
+
+// ---------- 1) Rota com mais erros (level === "ERROR") ----------
+const errosPorRota = {};
+for (const l of logs.filter((x) => x.level === 'ERROR')) {
+  errosPorRota[l.route] = (errosPorRota[l.route] || 0) + 1;
+}
+const ranking = Object.entries(errosPorRota).sort((a, b) => b[1] - a[1]);
+console.log('1) ERROS POR ROTA (ranking)');
+console.table(Object.fromEntries(ranking.map(([rota, qtd]) => [rota, { erros: qtd }])));
+console.log(`   >>> Rota com mais erros: ${ranking[0][0]} (${ranking[0][1]} erros)\n`);
+
+// ---------- 2) correlation_id com erro 504 (Timeout) ----------
+const timeouts = logs.filter((l) => l.status === 504);
+const porId = {};
+for (const l of timeouts) (porId[l.correlation_id] ||= []).push(l.linha);
+console.log('2) TIMEOUT 504');
+for (const [id, linhas] of Object.entries(porId)) {
+  console.log(`   >>> correlation_id: ${id} | linhas: ${linhas.join(', ')}`);
+}
+console.log();
+
+// ---------- 3) Vazamento de dados sensiveis (LGPD) ----------
+const CHAVES_SENSIVEIS = /senha|password|cpf|token|secret|authorization/i;
+const VALOR_CPF = /\b\d{3}\.\d{3}\.\d{3}-\d{2}\b/;
+const VALOR_JWT = /\beyJ[\w-]+\.[\w-]+\.[\w-]+/;
+
+const vazamentos = [];
+for (const l of logs) {
+  const achados = [];
+  for (const [k, v] of Object.entries(l)) {
+    if (k === 'linha') continue;
+    const s = String(v);
+    if (CHAVES_SENSIVEIS.test(k) || VALOR_CPF.test(s) || VALOR_JWT.test(s)) {
+      achados.push({ campo: k, valor: s });
+    }
+  }
+  if (achados.length) vazamentos.push({ linha: l.linha, correlation_id: l.correlation_id, achados });
+}
+
+console.log('3) VAZAMENTO DE DADOS SENSIVEIS (LGPD)');
+for (const v of vazamentos) {
+  console.log(`   >>> linha ${v.linha} (${v.correlation_id}): ` + v.achados.map((a) => `${a.campo}="${a.valor}"`).join(' | '));
+}
+console.log(`\n   Linhas com vazamento: ${vazamentos.map((v) => v.linha).join(', ')}`);
